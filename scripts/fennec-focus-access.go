@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
@@ -49,6 +50,9 @@ func run() error {
 	}
 	signature := append(first.FillBytes(make([]byte, 32)), second.FillBytes(make([]byte, 32))...)
 	token := unsigned + "." + base64.RawURLEncoding.EncodeToString(signature)
+	if os.Getenv("FENNEC_ENABLE_FOCUS") == "true" {
+		return enableFocus(token)
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	failed := false
 	for _, path := range []string{"bundleIds?filter[identifier]=com.runta.fennec", "certificates?limit=100", "devices?filter[platform]=MAC_OS&limit=100"} {
@@ -101,4 +105,82 @@ func run() error {
 		return fmt.Errorf("Apple provisioning access check failed; no account changes made")
 	}
 	return nil
+}
+
+func enableFocus(token string) error {
+	call := func(method, path string, payload any, target any) error {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		request, err := http.NewRequest(method, "https://api.appstoreconnect.apple.com/v1/"+path, bytes.NewReader(encoded))
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		fmt.Printf("%s %s: HTTP %d\n", method, path, response.StatusCode)
+		if response.StatusCode >= 300 {
+			var failure struct {
+				Errors []struct{ Code, Title, Detail string }
+			}
+			if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&failure); err != nil {
+				return fmt.Errorf("Apple HTTP %d", response.StatusCode)
+			}
+			for _, problem := range failure.Errors {
+				fmt.Printf("%s: %s — %s\n", problem.Code, problem.Title, problem.Detail)
+			}
+			return fmt.Errorf("Apple rejected Focus provisioning; no profile or certificate created")
+		}
+		return json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(target)
+	}
+	var identifiers struct {
+		Data []struct {
+			ID         string
+			Attributes struct{ Identifier string }
+		}
+	}
+	if err := call(http.MethodGet, "bundleIds?filter[identifier]=com.runta.fennec", nil, &identifiers); err != nil {
+		return err
+	}
+	bundleID := ""
+	for _, identifier := range identifiers.Data {
+		if identifier.Attributes.Identifier == "com.runta.fennec" {
+			bundleID = identifier.ID
+		}
+	}
+	if bundleID == "" {
+		var created struct{ Data struct{ ID string } }
+		payload := map[string]any{"data": map[string]any{"type": "bundleIds", "attributes": map[string]string{"identifier": "com.runta.fennec", "name": "Fennec Desktop", "platform": "UNIVERSAL"}}}
+		if err := call(http.MethodPost, "bundleIds", payload, &created); err != nil {
+			return err
+		}
+		bundleID = created.Data.ID
+	}
+	if bundleID == "" {
+		return fmt.Errorf("Apple returned no bundle ID resource")
+	}
+	fmt.Printf("Desktop bundle ID: %s (com.runta.fennec)\n", bundleID)
+	var capabilities struct {
+		Data []struct {
+			Attributes struct{ CapabilityType string }
+		}
+	}
+	if err := call(http.MethodGet, "bundleIds/"+bundleID+"/bundleIdCapabilities", nil, &capabilities); err != nil {
+		return err
+	}
+	for _, capability := range capabilities.Data {
+		fmt.Printf("Existing capability: %s\n", capability.Attributes.CapabilityType)
+		if capability.Attributes.CapabilityType == "COMMUNICATION_NOTIFICATIONS" {
+			return nil
+		}
+	}
+	payload := map[string]any{"data": map[string]any{"type": "bundleIdCapabilities", "attributes": map[string]string{"capabilityType": "COMMUNICATION_NOTIFICATIONS"}, "relationships": map[string]any{"bundleId": map[string]any{"data": map[string]string{"type": "bundleIds", "id": bundleID}}}}}
+	var result json.RawMessage
+	return call(http.MethodPost, "bundleIdCapabilities", payload, &result)
 }

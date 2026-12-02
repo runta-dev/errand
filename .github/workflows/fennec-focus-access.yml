@@ -1,6 +1,11 @@
 name: Check Fennec Focus provisioning access
 on:
   workflow_dispatch:
+    inputs:
+      enable_focus:
+        description: Register the Desktop identifier and enable Communication Notifications
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -18,4 +23,5 @@ jobs:
           APPLE_ASC_KEY_BASE64: ${{ secrets.APPLE_ASC_KEY_BASE64 }}
           APPLE_ASC_KEY_ID: ${{ vars.APPLE_ASC_KEY_ID }}
           APPLE_ASC_ISSUER_ID: ${{ vars.APPLE_ASC_ISSUER_ID }}
+          FENNEC_ENABLE_FOCUS: ${{ inputs.enable_focus }}
         run: go run scripts/fennec-focus-access.go
