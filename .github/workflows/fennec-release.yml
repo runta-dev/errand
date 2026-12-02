@@ -1,4 +1,5 @@
 name: Build Fennec macOS Release
+run-name: Fennec ${{ inputs.version || 'release' }} from ${{ inputs.source_sha || 'main' }}
 on:
   push:
     branches: [feat/fennec-release-ci]
