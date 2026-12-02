@@ -20,6 +20,48 @@ concurrency:
   group: fennec-apple-release
   cancel-in-progress: false
 jobs:
+  verify:
+    name: Verify Fennec source on macOS
+    runs-on: macos-15
+    environment: apple-release
+    timeout-minutes: 30
+    steps:
+      - name: Validate requested source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -z "$SOURCE_SHA" || "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Expected a full Fennec commit SHA'; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: runta-dev/fennec
+          ref: ${{ inputs.source_sha || 'main' }}
+          ssh-key: ${{ secrets.FENNEC_SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source belongs to Fennec main
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -eu
+          source_sha=$(git rev-parse HEAD)
+          if [ -n "$SOURCE_SHA" ]; then test "$source_sha" = "$SOURCE_SHA"; fi
+          git merge-base --is-ancestor HEAD origin/main
+          test -x scripts/package-release-macos.sh
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Verify source
+        run: |
+          make check
+          make check-ui
+          go test ./internal/account ./internal/control ./internal/controlplane ./internal/terminalinput ./internal/terminalnotice ./internal/sessionid ./internal/terminalstream
+
   package:
     name: Sign and notarize Fennec arm64
     runs-on: macos-15
@@ -55,12 +97,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
       # Fennec Terminal (desktop/, GPUI) ships in every release: Rust builds it
       # and Zig 0.16 builds its libghostty-vt.
       - name: Install Rust
+        id: rust
         run: |
           set -eu
           command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
@@ -69,14 +109,32 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           cargo --version
+          echo "rustc=$(rustc --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-      - name: Verify source
+      - name: Initialize desktop submodules
+        id: submodules
         run: |
-          make check
-          make check-ui
-          go test ./internal/account ./internal/control ./internal/controlplane ./internal/terminalinput ./internal/terminalnotice ./internal/sessionid ./internal/terminalstream
+          set -eu
+          git submodule update --init --depth 1 desktop/vendor/ghostty
+          git submodule update --init --recursive --depth 1 desktop/vendor/herdr-core
+          ghostty_sha=$(git rev-parse HEAD:desktop/vendor/ghostty | cut -c1-12)
+          herdr_sha=$(git rev-parse HEAD:desktop/vendor/herdr-core | cut -c1-12)
+          echo "key=${ghostty_sha}-${herdr_sha}" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry and release builds
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/target/release
+            desktop/vendor/herdr-core/target/release
+          key: fennec-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/vendor/herdr-core/Cargo.lock') }}
+          restore-keys: |
+            fennec-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.submodules.outputs.key }}-
+            fennec-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-
       - name: Sign, notarize, staple, and verify Fennec
         env:
           GH_TOKEN: ${{ github.token }}
