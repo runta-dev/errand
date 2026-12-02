@@ -113,7 +113,11 @@ func enableFocus(token string) error {
 		if err != nil {
 			return err
 		}
-		request, err := http.NewRequest(method, "https://api.appstoreconnect.apple.com/v1/"+path, bytes.NewReader(encoded))
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(encoded)
+		}
+		request, err := http.NewRequest(method, "https://api.appstoreconnect.apple.com/v1/"+path, body)
 		if err != nil {
 			return err
 		}
