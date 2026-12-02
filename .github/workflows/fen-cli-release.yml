@@ -1,0 +1,92 @@
+name: Build fen CLI
+run-name: fen CLI ${{ inputs.version }} from ${{ inputs.source_sha }}
+# Builds only the standalone fen CLI archives (Linux and macOS, amd64 and
+# arm64; darwin signed with Developer ID and notarized) for a stable Fennec
+# release. fennec-release.yml already produces them for every stable version;
+# this workflow is for adding them to a release that was built without them,
+# or rebuilding them. The packager comes from Fennec main (tooling_ref), the
+# binaries from source_sha, so an older release can be served too.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Fennec commit the release was built from (full SHA)
+        required: true
+        type: string
+      version:
+        description: Stable Fennec version (x.y.z)
+        required: true
+        type: string
+      tooling_ref:
+        description: Fennec ref that provides scripts/package-fen-cli.sh
+        required: false
+        type: string
+        default: main
+permissions:
+  contents: read
+concurrency:
+  group: fen-cli-release-${{ inputs.version }}
+  cancel-in-progress: false
+jobs:
+  package:
+    name: Sign and notarize fen CLI
+    runs-on: macos-15
+    environment: apple-release
+    timeout-minutes: 60
+    steps:
+      - name: Validate inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Expected a full Fennec commit SHA'; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::Expected a stable x.y.z version'; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: runta-dev/fennec
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.FENNEC_SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: runta-dev/fennec
+          ref: ${{ inputs.tooling_ref }}
+          ssh-key: ${{ secrets.FENNEC_SOURCE_DEPLOY_KEY }}
+          path: tooling
+          persist-credentials: false
+      - name: Verify source belongs to Fennec main
+        working-directory: source
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+      - name: Build, sign, notarize, and verify fen
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID || secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID || secrets.APPLE_NOTARY_ISSUER_ID }}
+          FENNEC_VERSION: ${{ inputs.version }}
+        run: ./tooling/scripts/package-fen-cli.sh --source source --out release
+      - name: Summary
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          {
+            printf '## fen CLI %s\n\nSource: `%s`\n\n```\n' "$VERSION" "$SOURCE_SHA"
+            cat "release/fen-$VERSION-SHA256SUMS"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fen-cli-${{ inputs.version }}-${{ inputs.source_sha }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
