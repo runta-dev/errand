@@ -41,8 +41,16 @@ trap cleanup EXIT
 started() { date -j -f '%a %b %e %T %Y' "$(ps -o lstart= -p "$1")" +%s; }
 
 # 1-2. Verify and install the signed/notarized candidate.
-zip=$(ls "$cand_dir"/Fennec-*-macos-arm64.zip); [ "$(echo "$zip" | wc -l)" = 1 ] || fail 'expected one candidate zip'
-(cd "$cand_dir" && grep -F "  $(basename "$zip")" SHA256SUMS | shasum -a 256 -c -)
+zips=()
+for f in "$cand_dir"/Fennec-*-macos-arm64.zip; do
+  # Only Fennec-<ver>-macos-arm64.zip; suffixed zips (-core, -symbols, ...) are not the candidate.
+  if [[ $(basename "$f") =~ ^Fennec-[0-9]+(\.[0-9]+)+-macos-arm64\.zip$ ]]; then zips+=("$f"); fi
+done
+[ "${#zips[@]}" = 1 ] || fail 'expected one candidate zip'
+zip=${zips[0]}
+sumline=$(cd "$cand_dir" && awk -v n="$(basename "$zip")" '$2 == n' SHA256SUMS)
+[ "$(printf '%s\n' "$sumline" | wc -l)" = 1 ] && [ -n "$sumline" ] || fail 'expected one SHA256SUMS entry for the candidate zip'
+(cd "$cand_dir" && printf '%s\n' "$sumline" | shasum -a 256 -c -)
 xattr -dr com.apple.quarantine "$cand_dir" || true
 ditto -x -k "$zip" "$work/cand"
 rm -rf "$app"; ditto "$work/cand/Fennec.app" "$app"
