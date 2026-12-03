@@ -180,7 +180,7 @@ func enableFocus(token string) error {
 	}
 	for _, capability := range capabilities.Data {
 		fmt.Printf("Existing capability: %s\n", capability.Attributes.CapabilityType)
-		if capability.Attributes.CapabilityType == "COMMUNICATION_NOTIFICATIONS" {
+		if capability.Attributes.CapabilityType == "USERNOTIFICATIONS_COMMUNICATION" || capability.Attributes.CapabilityType == "COMMUNICATION_NOTIFICATIONS" {
 			return nil
 		}
 	}
