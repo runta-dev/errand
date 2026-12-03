@@ -154,3 +154,36 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  upgrade-self:
+    name: Upgrade Fennec candidate to a throwaway +1
+    needs: package
+    if: ${{ !contains(inputs.version, '-nightly.') }}
+    runs-on: macos-15
+    environment: apple-release
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: fennec-macos-arm64-*
+          merge-multiple: true
+          path: candidate
+      - name: Upgrade the candidate to +1 through the in-app updater
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: scripts/fennec-upgrade-self.sh candidate upgrade-self-out
+      - name: Upload upgrade result and daemon logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: upgrade-self-${{ github.run_id }}
+          path: |
+            upgrade-self-out/*.json
+            upgrade-self-out/*.log
+            upgrade-self-out/*.txt
+          if-no-files-found: warn
+          retention-days: 14
