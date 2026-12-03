@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -50,6 +51,9 @@ func run() error {
 	}
 	signature := append(first.FillBytes(make([]byte, 32)), second.FillBytes(make([]byte, 32))...)
 	token := unsigned + "." + base64.RawURLEncoding.EncodeToString(signature)
+	if csr := os.Getenv("FENNEC_CERTIFICATE_CSR_BASE64"); csr != "" {
+		return createDevelopmentCertificate(token, csr)
+	}
 	if os.Getenv("FENNEC_ENABLE_FOCUS") == "true" {
 		return enableFocus(token)
 	}
@@ -105,6 +109,110 @@ func run() error {
 		return fmt.Errorf("Apple provisioning access check failed; no account changes made")
 	}
 	return nil
+}
+
+func createDevelopmentCertificate(token, encodedCSR string) error {
+	csrPEM, err := base64.StdEncoding.DecodeString(encodedCSR)
+	if err != nil {
+		return fmt.Errorf("decode public CSR: %w", err)
+	}
+	block, _ := pem.Decode(csrPEM)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		return fmt.Errorf("expected a public certificate request")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return err
+	}
+	type certificate struct {
+		ID         string `json:"id"`
+		Attributes struct {
+			CertificateContent string `json:"certificateContent"`
+			CertificateType    string `json:"certificateType"`
+		} `json:"attributes"`
+	}
+	call := func(method, path string, payload any, target any) error {
+		var body io.Reader
+		if payload != nil {
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			body = bytes.NewReader(encoded)
+		}
+		request, err := http.NewRequest(method, "https://api.appstoreconnect.apple.com/v1/"+path, body)
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		fmt.Printf("%s %s: HTTP %d\n", method, path, response.StatusCode)
+		if response.StatusCode >= 300 {
+			var failure struct {
+				Errors []struct{ Code, Title, Detail string }
+			}
+			if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&failure); err != nil {
+				return err
+			}
+			for _, problem := range failure.Errors {
+				fmt.Printf("%s: %s — %s\n", problem.Code, problem.Title, problem.Detail)
+			}
+			return fmt.Errorf("Apple rejected certificate request; no existing certificates were revoked")
+		}
+		return json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(target)
+	}
+	save := func(item certificate) error {
+		der, err := base64.StdEncoding.DecodeString(item.Attributes.CertificateContent)
+		if err != nil {
+			return err
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(parsed.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) {
+			return fmt.Errorf("certificate public key does not match CSR")
+		}
+		if err := os.MkdirAll("focus-provisioning", 0700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join("focus-provisioning", "development.cer"), der, 0600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join("focus-provisioning", "certificate-id.txt"), []byte(item.ID+"\n"), 0600); err != nil {
+			return err
+		}
+		fmt.Printf("Development certificate: id=%s type=%s expires=%s\n", item.ID, item.Attributes.CertificateType, parsed.NotAfter.Format(time.RFC3339))
+		return nil
+	}
+	var existing struct{ Data []certificate }
+	if err := call(http.MethodGet, "certificates?limit=200", nil, &existing); err != nil {
+		return err
+	}
+	for _, item := range existing.Data {
+		der, err := base64.StdEncoding.DecodeString(item.Attributes.CertificateContent)
+		if err != nil {
+			continue
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err == nil && bytes.Equal(parsed.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) && time.Now().Before(parsed.NotAfter) && item.Attributes.CertificateType == "MAC_APP_DEVELOPMENT" {
+			return save(item)
+		}
+	}
+	var created struct{ Data certificate }
+	payload := map[string]any{"data": map[string]any{"type": "certificates", "attributes": map[string]string{"certificateType": "MAC_APP_DEVELOPMENT", "csrContent": string(csrPEM)}}}
+	if err := call(http.MethodPost, "certificates", payload, &created); err != nil {
+		return err
+	}
+	return save(created.Data)
 }
 
 func enableFocus(token string) error {

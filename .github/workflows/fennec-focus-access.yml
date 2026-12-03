@@ -6,6 +6,10 @@ on:
         description: Register the Desktop identifier and enable Communication Notifications
         type: boolean
         default: false
+      certificate_csr_base64:
+        description: Public CSR for a Mac development certificate (private key must stay on the Mac)
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -24,4 +28,13 @@ jobs:
           APPLE_ASC_KEY_ID: ${{ vars.APPLE_ASC_KEY_ID }}
           APPLE_ASC_ISSUER_ID: ${{ vars.APPLE_ASC_ISSUER_ID }}
           FENNEC_ENABLE_FOCUS: ${{ inputs.enable_focus }}
+          FENNEC_CERTIFICATE_CSR_BASE64: ${{ inputs.certificate_csr_base64 }}
         run: go run scripts/fennec-focus-access.go
+      - name: Save public development certificate
+        if: inputs.certificate_csr_base64 != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fennec-development-certificate
+          path: focus-provisioning/
+          if-no-files-found: error
+          retention-days: 7
