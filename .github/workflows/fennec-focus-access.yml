@@ -10,6 +10,14 @@ on:
         description: Public CSR for a Mac development certificate (private key must stay on the Mac)
         type: string
         default: ''
+      profile_certificate_id:
+        description: Existing Mac development certificate ID for profile creation
+        type: string
+        default: ''
+      profile_devices_json:
+        description: Public device registrations as JSON objects with name and udid
+        type: string
+        default: '[]'
 permissions:
   contents: read
 jobs:
@@ -29,9 +37,11 @@ jobs:
           APPLE_ASC_ISSUER_ID: ${{ vars.APPLE_ASC_ISSUER_ID }}
           FENNEC_ENABLE_FOCUS: ${{ inputs.enable_focus }}
           FENNEC_CERTIFICATE_CSR_BASE64: ${{ inputs.certificate_csr_base64 }}
+          FENNEC_PROFILE_CERTIFICATE_ID: ${{ inputs.profile_certificate_id }}
+          FENNEC_PROFILE_DEVICES_JSON: ${{ inputs.profile_devices_json }}
         run: go run scripts/fennec-focus-access.go
       - name: Save public development certificate
-        if: inputs.certificate_csr_base64 != ''
+        if: inputs.certificate_csr_base64 != '' || inputs.profile_certificate_id != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fennec-development-certificate
