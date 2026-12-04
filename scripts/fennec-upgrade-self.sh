@@ -49,7 +49,7 @@ done
 [ "${#zips[@]}" = 1 ] || fail 'expected one candidate zip'
 zip=${zips[0]}
 sumline=$(cd "$cand_dir" && awk -v n="$(basename "$zip")" '$2 == n' SHA256SUMS)
-[ "$(printf '%s\n' "$sumline" | wc -l)" = 1 ] && [ -n "$sumline" ] || fail 'expected one SHA256SUMS entry for the candidate zip'
+[ -n "$sumline" ] && [ "$(printf '%s\n' "$sumline" | awk 'END {print NR}')" -eq 1 ] || fail 'expected one SHA256SUMS entry for the candidate zip'
 (cd "$cand_dir" && printf '%s\n' "$sumline" | shasum -a 256 -c -)
 xattr -dr com.apple.quarantine "$cand_dir" || true
 ditto -x -k "$zip" "$work/cand"
