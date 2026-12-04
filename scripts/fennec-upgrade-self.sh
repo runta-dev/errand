@@ -16,6 +16,13 @@ kc=$work/signing.keychain-db
 p12=$work/cert.p12
 mkdir -p "$out"
 result=fail; previous=; plus=; server=; orig_kcs=; kcs_saved=
+# Evidence state (all written into $out; see cleanup).
+status_log=$out/update-status.log; : > "$status_log"
+: > "$out/update.log"
+status_polls=0; last_status=; update_attempts=0; update_off=0; up=
+max_attempts=3
+gui_pid_before=; gui_pid_after=; daemon_pid_before=; daemon_pid_after=
+codesign_result=; t0=
 
 fail() { echo "::error::$*"; exit 1; }
 drop_keys() {
@@ -32,10 +39,24 @@ cleanup() {
   [ -z "$server" ] || kill "$server" 2>/dev/null || true
   launchctl print "gui/$UID/com.runta.fennec.daemon" > "$out/daemon-launchctl.txt" 2>&1 || true
   find "$HOME/.config/fennec" "$HOME/Library/Logs/Fennec" -name '*.log' -type f 2>/dev/null |
-    while read -r f; do cp "$f" "$out/daemon-$(basename "$f")" || true; done
+    while read -r f; do cp "$f" "$out/daemon-$(basename "$f")" || true; done || true
   src=$(jq -r '.source_sha // empty' "$cand_dir/provenance.json" 2>/dev/null || true)
+  update_exit=; [ ! -f "$work/update.rc" ] || update_exit=$(cat "$work/update.rc" 2>/dev/null || true)
+  printf 'gui_pid_before=%s\ngui_pid_after=%s\ndaemon_pid_before=%s\ndaemon_pid_after=%s\n' \
+    "$gui_pid_before" "$gui_pid_after" "$daemon_pid_before" "$daemon_pid_after" > "$out/pids.txt" || true
+  elapsed=; [ -z "$t0" ] || elapsed=$(($(date +%s) - t0))
+  last_state=$(jq -r '.state // empty' <<<"$last_status" 2>/dev/null || true)
   jq -n --arg p "$previous" --arg n "$plus" --arg s "$src" --arg r "$result" \
-    '{previous:$p, plus_one:$n, source_sha:$s, result:$r} | with_entries(select(.value != ""))' > "$out/upgrade-self.json"
+    --arg gb "$gui_pid_before" --arg ga "$gui_pid_after" \
+    --arg db "$daemon_pid_before" --arg da "$daemon_pid_after" \
+    --arg cs "$codesign_result" --arg ls "$(printf '%s' "$last_status" | cut -c1-500)" --arg lst "$last_state" \
+    --arg ue "$update_exit" --argjson ua "$update_attempts" --argjson sp "$status_polls" --arg el "$elapsed" \
+    '{previous:$p, plus_one:$n, source_sha:$s, result:$r,
+      gui_pid:{before:($gb|tonumber? // null), after:($ga|tonumber? // null)},
+      daemon_pid:{before:($db|tonumber? // null), after:($da|tonumber? // null)},
+      codesign_verify:$cs, update_status_last:$ls, update_state_last:$lst,
+      update_attempts:$ua, update_exit:$ue, status_polls:$sp, elapsed_seconds:($el|tonumber? // null)}
+     | with_entries(select(.value != "" and .value != null))' > "$out/upgrade-self.json"
 }
 trap cleanup EXIT
 started() { date -j -f '%a %b %e %T %Y' "$(ps -o lstart= -p "$1")" +%s; }
@@ -107,21 +128,68 @@ python3 -m http.server "$port" --bind 127.0.0.1 --directory "$work/feed" >"$work
 launchctl setenv FENNEC_UPDATE_FEED "$base/latest.json"
 
 # 6. Launch the real app so GUI prewarm and Warm run.
+daemon_pid() { launchctl print "gui/$UID/com.runta.fennec.daemon" 2>/dev/null | awk -F' = ' '$1 ~ /^[ \t]*pid$/ {print $2; exit}' || true; }
 open -a "$app"
 for _ in $(seq 90); do [ -S "$sock" ] && break; sleep 2; done
 [ -S "$sock" ] || fail 'control socket did not appear'
+
+# Every `fen update status` poll (UTC timestamp plus payload) goes to update-status.log.
+poll_status() {
+  s=$("$fen" update status 2>"$work/status.err" || true)
+  status_polls=$((status_polls + 1))
+  local payload err
+  payload=$({ jq -c . <<<"$s" 2>/dev/null || printf '%s' "$s"; } | tr '\n' ' ' | sed 's/ *$//')
+  err=$(tr '\n' ' ' < "$work/status.err" | sed 's/ *$//')
+  printf '%s %s%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${payload:-<empty>}" "${err:+ [stderr] $err}" >> "$status_log"
+  last_status=$payload
+}
+
+# A socket file is not a ready daemon (the last run's `fen update` printed just EOF).
+# Wait until `fen update status` returns a real snapshot before triggering.
+ready=
+for _ in $(seq 60); do
+  poll_status
+  if [ -n "$(jq -r '.state // empty' <<<"$s" 2>/dev/null || true)" ]; then ready=1; break; fi
+  sleep 2
+done
+[ -n "$ready" ] || fail 'control socket never returned an update status snapshot'
+gui_pid_before=$(pgrep -x Fennec | head -n1 || true)
+daemon_pid_before=$(daemon_pid)
+echo "GUI pid before update: ${gui_pid_before:-none}; daemon pid: ${daemon_pid_before:-none}"
 t0=$(date +%s)
 
-# 7. Trigger the in-app update (15 minute timebox).
-"$fen" update > "$out/update.log" 2>&1 & up=$!
+# 7. Trigger the in-app update (15 minute timebox). stdout and stderr go to the job log
+# and to update.log; the exit status goes to $work/update.rc.
+trigger_update() {
+  update_attempts=$((update_attempts + 1))
+  rm -f "$work/update.rc"
+  printf '=== fen update attempt %s at %s ===\n' "$update_attempts" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$out/update.log"
+  update_off=$(($(wc -c < "$out/update.log")))
+  { rc=0; "$fen" update 2>&1 || rc=$?; echo "$rc" > "$work/update.rc"; } | tee -a "$out/update.log" & up=$!
+}
+# True when the last attempt produced nothing useful (empty, or just EOF).
+attempt_unusable() {
+  local o
+  o=$(tail -c +$((update_off + 1)) "$out/update.log" | tr -d '[:space:]')
+  [ -z "$o" ] || { [ "${#o}" -le 80 ] && [ "${o%EOF}" != "$o" ]; }
+}
+trigger_update
 deadline=$((SECONDS + 900))
 while :; do
   grep -Eq 'Could not (download|install)' "$out/update.log" && fail 'update reported a download/install failure'
-  s=$("$fen" update status 2>/dev/null || true)
+  poll_status
   [ "$(jq -r .current <<<"$s" 2>/dev/null)" = "$plus" ] && break
   state=$(jq -r .state <<<"$s" 2>/dev/null || true)
   [ "$state" != error ] || fail 'update state=error'
-  if ! kill -0 "$up" 2>/dev/null && [ "$state" = available ]; then fail 'update finished but state=available'; fi
+  if ! kill -0 "$up" 2>/dev/null && [ "$state" = available ]; then
+    if attempt_unusable; then
+      # The trigger itself failed (EOF or no output): retry a bounded number of times.
+      [ "$update_attempts" -lt "$max_attempts" ] || fail "fen update gave no usable result after $max_attempts attempts"
+      (( SECONDS < deadline )) || fail 'update timed out'
+      sleep 3; trigger_update; continue
+    fi
+    fail 'update finished but state=available'
+  fi
   (( SECONDS < deadline )) || fail 'update timed out'
   sleep 5
 done
@@ -131,7 +199,13 @@ done
 dprog=$(launchctl print "gui/$UID/com.runta.fennec.daemon" | awk -F' = ' '$1 ~ /^[ \t]*program$/ {print $2; exit}')
 dpid=$(launchctl print "gui/$UID/com.runta.fennec.daemon" | awk -F' = ' '$1 ~ /^[ \t]*pid$/ {print $2; exit}')
 case $dprog in "$app"/*) ;; *) fail "daemon runs outside $app: $dprog";; esac
+daemon_pid_after=$dpid
 [ "$(started "$dpid")" -ge "$t0" ] || fail 'daemon was not restarted by the update'
-gpid=$(pgrep -x Fennec | head -n1); [ -n "$gpid" ] && [ "$(started "$gpid")" -ge "$t0" ] || fail 'GUI was not relaunched'
-codesign --verify --deep --strict "$app"
+gpid=$(pgrep -x Fennec | head -n1); gui_pid_after=$gpid
+[ -n "$gpid" ] && [ "$(started "$gpid")" -ge "$t0" ] || fail 'GUI was not relaunched'
+echo "GUI pid after update: $gpid (before: ${gui_pid_before:-none})"
+cs_rc=0
+codesign --verify --deep --strict --verbose=2 "$app" > "$out/codesign-verify.log" 2>&1 || cs_rc=$?
+cat "$out/codesign-verify.log"
+if [ "$cs_rc" = 0 ]; then codesign_result=pass; else codesign_result="fail($cs_rc)"; fail "codesign verify failed on installed +1 (exit $cs_rc)"; fi
 result=pass
