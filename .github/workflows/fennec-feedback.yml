@@ -1,0 +1,44 @@
+name: Read Fennec App Store Connect feedback
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full Fennec main commit containing the feedback skill
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  read-feedback:
+    runs-on: ubuntu-latest
+    environment: apple-release
+    timeout-minutes: 15
+    steps:
+      - name: Validate source identifier
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: runta-dev/fennec
+          ref: ${{ inputs.source_sha }}
+          path: source
+          fetch-depth: 0
+          ssh-key: ${{ secrets.FENNEC_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Require published Fennec source
+        working-directory: source
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.2.23
+      - name: Read feedback metadata with the existing release key
+        working-directory: source/.agent/skills/app-store-connect
+        env:
+          APPLE_ASC_KEY_ID: ${{ vars.APPLE_ASC_KEY_ID }}
+          APPLE_ASC_ISSUER_ID: ${{ vars.APPLE_ASC_ISSUER_ID }}
+          APPLE_ASC_KEY_BASE64: ${{ secrets.APPLE_ASC_KEY_BASE64 }}
+        run: bun run app-store-connect.ts read --scope-file scope.example.json --summary
