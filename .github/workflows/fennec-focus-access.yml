@@ -2,6 +2,11 @@ name: Check Fennec Focus provisioning access
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Platform to provision
+        type: choice
+        options: [macos, ios]
+        default: macos
       enable_focus:
         description: Register the Desktop identifier and enable Communication Notifications
         type: boolean
@@ -36,6 +41,7 @@ jobs:
           APPLE_ASC_KEY_ID: ${{ vars.APPLE_ASC_KEY_ID }}
           APPLE_ASC_ISSUER_ID: ${{ vars.APPLE_ASC_ISSUER_ID }}
           FENNEC_ENABLE_FOCUS: ${{ inputs.enable_focus }}
+          FENNEC_PROVISION_PLATFORM: ${{ inputs.platform }}
           FENNEC_CERTIFICATE_CSR_BASE64: ${{ inputs.certificate_csr_base64 }}
           FENNEC_PROFILE_CERTIFICATE_ID: ${{ inputs.profile_certificate_id }}
           FENNEC_PROFILE_DEVICES_JSON: ${{ inputs.profile_devices_json }}

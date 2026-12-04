@@ -26,6 +26,13 @@ func main() {
 }
 
 func run() error {
+	platform := os.Getenv("FENNEC_PROVISION_PLATFORM")
+	if platform != "" && platform != "macos" && platform != "ios" {
+		return fmt.Errorf("unsupported provisioning platform")
+	}
+	if platform == "ios" && os.Getenv("FENNEC_ENABLE_FOCUS") == "true" {
+		return fmt.Errorf("Focus provisioning is macOS-only")
+	}
 	keyBytes, err := base64.StdEncoding.DecodeString(os.Getenv("APPLE_ASC_KEY_BASE64"))
 	if err != nil {
 		return fmt.Errorf("decode API key: %w", err)
@@ -119,6 +126,10 @@ func run() error {
 }
 
 func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error {
+	identifier, platform, profileType := "com.runta.fennec", "MAC_OS", "MAC_APP_DEVELOPMENT"
+	if os.Getenv("FENNEC_PROVISION_PLATFORM") == "ios" {
+		identifier, platform, profileType = "com.runta.fennec.ios", "IOS", "IOS_APP_DEVELOPMENT"
+	}
 	var requested []struct {
 		Name string `json:"name"`
 		UDID string `json:"udid"`
@@ -175,17 +186,17 @@ func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error
 			Attributes struct{ Identifier string }
 		}
 	}
-	if err := call(http.MethodGet, "bundleIds?filter[identifier]=com.runta.fennec", nil, &identifiers); err != nil {
+	if err := call(http.MethodGet, "bundleIds?filter[identifier]="+identifier, nil, &identifiers); err != nil {
 		return err
 	}
 	bundleID := ""
 	for _, item := range identifiers.Data {
-		if item.Attributes.Identifier == "com.runta.fennec" {
+		if item.Attributes.Identifier == identifier {
 			bundleID = item.ID
 		}
 	}
 	if bundleID == "" {
-		return fmt.Errorf("Desktop bundle ID not found")
+		return fmt.Errorf("bundle ID %s not found", identifier)
 	}
 	var capabilities struct {
 		Data []struct {
@@ -199,7 +210,7 @@ func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error
 	for _, item := range capabilities.Data {
 		focusEnabled = focusEnabled || item.Attributes.CapabilityType == "USERNOTIFICATIONS_COMMUNICATION"
 	}
-	if !focusEnabled {
+	if platform == "MAC_OS" && !focusEnabled {
 		return fmt.Errorf("Desktop communication capability is not enabled")
 	}
 	devices := []map[string]string{}
@@ -215,13 +226,13 @@ func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error
 		}
 		deviceID := ""
 		for _, item := range existing.Data {
-			if item.Attributes.Udid == device.UDID && item.Attributes.Platform == "MAC_OS" && item.Attributes.Status == "ENABLED" {
+			if item.Attributes.Udid == device.UDID && item.Attributes.Platform == platform && item.Attributes.Status == "ENABLED" {
 				deviceID = item.ID
 			}
 		}
 		if deviceID == "" {
 			var created struct{ Data struct{ ID string } }
-			payload := map[string]any{"data": map[string]any{"type": "devices", "attributes": map[string]string{"name": device.Name, "udid": device.UDID, "platform": "MAC_OS"}}}
+			payload := map[string]any{"data": map[string]any{"type": "devices", "attributes": map[string]string{"name": device.Name, "udid": device.UDID, "platform": platform}}}
 			if err := call(http.MethodPost, "devices", payload, &created); err != nil {
 				return err
 			}
@@ -235,7 +246,7 @@ func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error
 			Attributes struct{ ProfileContent, ProfileState string }
 		}
 	}
-	payload := map[string]any{"data": map[string]any{"type": "profiles", "attributes": map[string]string{"name": "Fennec Desktop Focus Development " + time.Now().Format("20060102-150405"), "profileType": "MAC_APP_DEVELOPMENT"}, "relationships": map[string]any{
+	payload := map[string]any{"data": map[string]any{"type": "profiles", "attributes": map[string]string{"name": "Fennec " + platform + " Development " + time.Now().Format("20060102-150405"), "profileType": profileType}, "relationships": map[string]any{
 		"bundleId":     map[string]any{"data": map[string]string{"type": "bundleIds", "id": bundleID}},
 		"certificates": map[string]any{"data": []map[string]string{{"type": "certificates", "id": certificateID}}},
 		"devices":      map[string]any{"data": devices},
@@ -256,11 +267,15 @@ func createMacDevelopmentProfile(token, certificateID, devicesJSON string) error
 	if err := os.WriteFile(filepath.Join("focus-provisioning", "development.provisionprofile"), profile, 0600); err != nil {
 		return err
 	}
-	fmt.Printf("Created Mac development profile: id=%s state=%s\n", created.Data.ID, created.Data.Attributes.ProfileState)
+	fmt.Printf("Created %s development profile: id=%s state=%s\n", platform, created.Data.ID, created.Data.Attributes.ProfileState)
 	return nil
 }
 
 func createDevelopmentCertificate(token, encodedCSR string) error {
+	certificateType := "MAC_APP_DEVELOPMENT"
+	if os.Getenv("FENNEC_PROVISION_PLATFORM") == "ios" {
+		certificateType = "DEVELOPMENT"
+	}
 	csrPEM, err := base64.StdEncoding.DecodeString(encodedCSR)
 	if err != nil {
 		return fmt.Errorf("decode public CSR: %w", err)
@@ -352,12 +367,12 @@ func createDevelopmentCertificate(token, encodedCSR string) error {
 			continue
 		}
 		parsed, err := x509.ParseCertificate(der)
-		if err == nil && bytes.Equal(parsed.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) && time.Now().Before(parsed.NotAfter) && item.Attributes.CertificateType == "MAC_APP_DEVELOPMENT" {
+		if err == nil && bytes.Equal(parsed.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) && time.Now().Before(parsed.NotAfter) && item.Attributes.CertificateType == certificateType {
 			return save(item)
 		}
 	}
 	var created struct{ Data certificate }
-	payload := map[string]any{"data": map[string]any{"type": "certificates", "attributes": map[string]string{"certificateType": "MAC_APP_DEVELOPMENT", "csrContent": string(csrPEM)}}}
+	payload := map[string]any{"data": map[string]any{"type": "certificates", "attributes": map[string]string{"certificateType": certificateType, "csrContent": string(csrPEM)}}}
 	if err := call(http.MethodPost, "certificates", payload, &created); err != nil {
 		return err
 	}
